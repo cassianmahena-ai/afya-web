@@ -352,9 +352,12 @@ Payload shape:
 
 Client-side protections: required fields, a consent checkbox, a hidden
 `company` honeypot, a 2-minute `localStorage` rate limit, and a date that cannot
-be in the past. Server-side protections in `Code.gs`: validation, a 60-second
-per-phone throttle, length limits, and HTML escaping before the email is built.
-Neither side replaces the other.
+be in the past. Server-side protections in `Code.gs`: validation (including a
+real, non-past date within a year and an optional HH:MM time), a 60-second
+per-phone throttle, a cap of 10 emails per 10 minutes across all senders, a
+reserve of 5 emails from the daily Gmail quota, length limits, and HTML escaping
+before the email is built. The form shows success only when the script answers
+`ok: true`. Neither side replaces the other.
 
 If the clinic ever wants phone/WhatsApp only, set `site.enquiryMode` to
 `"phone"`. The form is replaced by a call/WhatsApp panel.

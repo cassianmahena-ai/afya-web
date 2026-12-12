@@ -13,6 +13,12 @@ var SITE_URL = "https://lupyana-polyclinic.vercel.app";
 var TIME_ZONE = "Africa/Dar_es_Salaam";
 var MIN_SECONDS_BETWEEN_SENDS = 60;
 var MAX_MESSAGE_LENGTH = 2000;
+// Caps across all senders, so rotating phone numbers cannot use up the
+// account's daily MailApp quota and block real enquiries.
+var BURST_WINDOW_SECONDS = 600;
+var MAX_SENDS_PER_BURST = 10;
+var RESERVED_DAILY_QUOTA = 5;
+var MAX_DAYS_AHEAD = 365;
 
 function doGet() {
   return ContentService.createTextOutput(
@@ -30,78 +36,97 @@ function doPost(e) {
     var error = validate_(data);
     if (error) return respond_({ ok: false, error: error });
 
-    var phoneKey = "enquiry_" + digits_(data.phone);
-    var cache = CacheService.getScriptCache();
-    if (cache.get(phoneKey)) {
-      return respond_({ ok: false, error: "rate_limited" });
+    var lock = LockService.getScriptLock();
+    if (!lock.tryLock(10000)) return respond_({ ok: false, error: "busy" });
+    try {
+      return send_(data);
+    } finally {
+      lock.releaseLock();
     }
-
-    var when = Utilities.formatDate(new Date(), TIME_ZONE, "dd MMM yyyy, HH:mm");
-    var subject =
-      "Website enquiry — " +
-      clean_(data.fullName, 80) +
-      " — " +
-      clean_(data.serviceLabel || data.service, 80);
-
-    var body = [
-      "New appointment enquiry from the " + SITE_NAME + " website.",
-      "",
-      "Sent: " + when + " (" + TIME_ZONE + ")",
-      "Language: " + (data.language === "sw" ? "Swahili" : "English"),
-      "",
-      "Name: " + clean_(data.fullName, 120),
-      "Phone / WhatsApp: " + clean_(data.phone, 40),
-      "Preferred date: " + clean_(data.preferredDate, 20),
-      "Preferred time: " + (clean_(data.preferredTime, 20) || "Not specified"),
-      "Service: " + clean_(data.serviceLabel || data.service, 120),
-      "",
-      "Message:",
-      clean_(data.message, MAX_MESSAGE_LENGTH) || "(none)",
-      "",
-      "Page: " + clean_(data.page, 300),
-      "",
-      "Reply to this email or call the number above. The website form does",
-      "not collect medical history, diagnoses or prescriptions."
-    ].join("\n");
-
-    var html =
-      '<div style="font-family:Arial,Helvetica,sans-serif;max-width:640px;color:#0f2a2a">' +
-      '<h2 style="margin:0 0 4px;color:#0b5d5a">New website enquiry</h2>' +
-      '<p style="margin:0 0 18px;color:#4b6363">' +
-      escapeHtml_(when) +
-      " · " +
-      (data.language === "sw" ? "Swahili" : "English") +
-      "</p>" +
-      table_([
-        ["Name", clean_(data.fullName, 120)],
-        ["Phone / WhatsApp", clean_(data.phone, 40)],
-        ["Preferred date", clean_(data.preferredDate, 20)],
-        ["Preferred time", clean_(data.preferredTime, 20) || "Not specified"],
-        ["Service", clean_(data.serviceLabel || data.service, 120)]
-      ]) +
-      '<p style="margin:16px 0 4px;font-weight:bold">Message</p>' +
-      '<p style="margin:0;white-space:pre-wrap">' +
-      escapeHtml_(clean_(data.message, MAX_MESSAGE_LENGTH) || "(none)") +
-      "</p>" +
-      '<p style="margin:20px 0 0;color:#4b6363;font-size:12px">Sent from ' +
-      escapeHtml_(SITE_URL) +
-      " · " +
-      escapeHtml_(clean_(data.page, 300)) +
-      "</p></div>";
-
-    MailApp.sendEmail({
-      to: RECIPIENT,
-      subject: subject,
-      body: body,
-      htmlBody: html
-    });
-
-    cache.put(phoneKey, "1", MIN_SECONDS_BETWEEN_SENDS);
-    return respond_({ ok: true });
   } catch (error) {
     console.error("Enquiry failed: " + (error && error.stack ? error.stack : error));
     return respond_({ ok: false, error: "server_error" });
   }
+}
+
+function send_(data) {
+  var phoneKey = "enquiry_" + digits_(data.phone);
+  var burstKey = "enquiry_burst";
+  var cache = CacheService.getScriptCache();
+  if (cache.get(phoneKey)) {
+    return respond_({ ok: false, error: "rate_limited" });
+  }
+  var burst = Number(cache.get(burstKey) || 0);
+  if (burst >= MAX_SENDS_PER_BURST) {
+    return respond_({ ok: false, error: "busy" });
+  }
+  if (MailApp.getRemainingDailyQuota() <= RESERVED_DAILY_QUOTA) {
+    return respond_({ ok: false, error: "busy" });
+  }
+
+  var when = Utilities.formatDate(new Date(), TIME_ZONE, "dd MMM yyyy, HH:mm");
+  var subject =
+    "Website enquiry — " +
+    clean_(data.fullName, 80) +
+    " — " +
+    clean_(data.serviceLabel || data.service, 80);
+
+  var body = [
+    "New appointment enquiry from the " + SITE_NAME + " website.",
+    "",
+    "Sent: " + when + " (" + TIME_ZONE + ")",
+    "Language: " + (data.language === "sw" ? "Swahili" : "English"),
+    "",
+    "Name: " + clean_(data.fullName, 120),
+    "Phone / WhatsApp: " + clean_(data.phone, 40),
+    "Preferred date: " + clean_(data.preferredDate, 20),
+    "Preferred time: " + (clean_(data.preferredTime, 20) || "Not specified"),
+    "Service: " + clean_(data.serviceLabel || data.service, 120),
+    "",
+    "Message:",
+    clean_(data.message, MAX_MESSAGE_LENGTH) || "(none)",
+    "",
+    "Page: " + clean_(data.page, 300),
+    "",
+    "Reply to this email or call the number above. The website form does",
+    "not collect medical history, diagnoses or prescriptions."
+  ].join("\n");
+
+  var html =
+    '<div style="font-family:Arial,Helvetica,sans-serif;max-width:640px;color:#0f2a2a">' +
+    '<h2 style="margin:0 0 4px;color:#0b5d5a">New website enquiry</h2>' +
+    '<p style="margin:0 0 18px;color:#4b6363">' +
+    escapeHtml_(when) +
+    " · " +
+    (data.language === "sw" ? "Swahili" : "English") +
+    "</p>" +
+    table_([
+      ["Name", clean_(data.fullName, 120)],
+      ["Phone / WhatsApp", clean_(data.phone, 40)],
+      ["Preferred date", clean_(data.preferredDate, 20)],
+      ["Preferred time", clean_(data.preferredTime, 20) || "Not specified"],
+      ["Service", clean_(data.serviceLabel || data.service, 120)]
+    ]) +
+    '<p style="margin:16px 0 4px;font-weight:bold">Message</p>' +
+    '<p style="margin:0;white-space:pre-wrap">' +
+    escapeHtml_(clean_(data.message, MAX_MESSAGE_LENGTH) || "(none)") +
+    "</p>" +
+    '<p style="margin:20px 0 0;color:#4b6363;font-size:12px">Sent from ' +
+    escapeHtml_(SITE_URL) +
+    " · " +
+    escapeHtml_(clean_(data.page, 300)) +
+    "</p></div>";
+
+  MailApp.sendEmail({
+    to: RECIPIENT,
+    subject: subject,
+    body: body,
+    htmlBody: html
+  });
+
+  cache.put(phoneKey, "1", MIN_SECONDS_BETWEEN_SENDS);
+  cache.put(burstKey, String(burst + 1), BURST_WINDOW_SECONDS);
+  return respond_({ ok: true });
 }
 
 /* --------------------------------------------------------------------------
@@ -126,12 +151,34 @@ function parsePayload_(e) {
 function validate_(data) {
   if (!clean_(data.fullName, 120)) return "name_required";
   if (digits_(data.phone).length < 7) return "phone_required";
-  if (!clean_(data.preferredDate, 20)) return "date_required";
+  if (!isValidDate_(clean_(data.preferredDate, 20))) return "date_invalid";
+  var time = clean_(data.preferredTime, 20);
+  if (time && !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) return "time_invalid";
   if (!clean_(data.service, 80)) return "service_required";
   if (data.consent !== true && data.consent !== "true" && data.consent !== "on") {
     return "consent_required";
   }
   return "";
+}
+
+function isValidDate_(value) {
+  var match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return false;
+  var year = Number(match[1]);
+  var month = Number(match[2]);
+  var day = Number(match[3]);
+  var date = new Date(Date.UTC(year, month - 1, day));
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) {
+    return false;
+  }
+  var today = Utilities.formatDate(new Date(), TIME_ZONE, "yyyy-MM-dd").split("-");
+  var todayUtc = Date.UTC(Number(today[0]), Number(today[1]) - 1, Number(today[2]));
+  var daysAhead = (date.getTime() - todayUtc) / 86400000;
+  return daysAhead >= 0 && daysAhead <= MAX_DAYS_AHEAD;
 }
 
 function clean_(value, limit) {

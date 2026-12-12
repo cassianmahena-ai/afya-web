@@ -1267,8 +1267,21 @@
 
         // An opaque response cannot be inspected, but the request did reach the
         // endpoint; treat it as delivered rather than showing a false error.
-        if (!(response.type === "opaque" || response.status === 0) && !response.ok) {
-          throw new Error(`HTTP ${response.status}`);
+        if (!(response.type === "opaque" || response.status === 0)) {
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          // Apps Script answers 200 even when it rejects an enquiry, so the
+          // body decides whether it was actually sent.
+          let result = null;
+          try {
+            result = await response.json();
+          } catch (parseError) {
+            result = null;
+          }
+          if ((isAppsScript && !(result && result.ok === true)) || (result && result.ok === false)) {
+            const rejected = new Error((result && result.error) || "invalid_response");
+            rejected.code = result && result.error;
+            throw rejected;
+          }
         }
 
         localStorage.setItem("lupyana_enquiry_last", String(Date.now()));
@@ -1289,7 +1302,8 @@
         // The dedicated page makes successful submissions easy to measure.
         window.setTimeout(() => window.location.assign("thank-you.html"), 700);
       } catch (error) {
-        showFormStatus("error", t("appointment.form.error"));
+        const rateLimited = error && error.code === "rate_limited";
+        showFormStatus("error", t(rateLimited ? "appointment.form.rateLimited" : "appointment.form.error"));
       } finally {
         if (submit) {
           submit.disabled = false;
